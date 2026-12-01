@@ -1,6 +1,7 @@
 from typing import Annotated, List
 from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from moonshine_voice import (
     Transcriber,
     load_wav_file,
@@ -12,6 +13,7 @@ import os
 import wave
 import struct
 import time
+import tempfile
 
 model_path, model_arch = get_model_for_language("en")
 transcriber = Transcriber(model_path=model_path, model_arch=model_arch)
@@ -96,13 +98,21 @@ async def convert_text_to_speech(text: str):
     # Save the generated speech to a temporary WAV file
     timestamp = int(time.time())
     filename = f"generated_speech_{timestamp}.wav"
-    temp_file_path = f"tmp/{filename}"
     if not os.path.isdir("tmp"):
         os.makedirs("tmp")    
 
-    save_tuple_to_wav(pcm_data, temp_file_path)
+    with tempfile.NamedTemporaryFile(suffix=".wav", dir="tmp", delete=False) as temp_file:
+        temp_file_path = temp_file.name
+    try:
+        save_tuple_to_wav(pcm_data, temp_file_path)
+    except Exception:
+        os.remove(temp_file_path)
+        raise
 
-    return FileResponse(temp_file_path, media_type="audio/wav", filename=filename)
+    return FileResponse(
+        temp_file_path, media_type="audio/wav", filename=filename,
+        background=BackgroundTask(os.remove, temp_file_path),
+    )
 
 def main() -> None:
     print("Hello from voice!")
