@@ -3,6 +3,8 @@ import io
 import os
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -93,6 +95,30 @@ class SpeechApiTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "write failed"):
                 self.client.post("/text", params={"text": "hello"})
         self.assertEqual(list(Path("tmp").iterdir()), [])
+
+    def test_slow_inference_does_not_block_other_endpoints(self):
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_synthesize(text):
+            started.set()
+            release.wait(5)
+            return [0.0], 16000
+
+        self.tts.synthesize.side_effect = slow_synthesize
+        slow = threading.Thread(
+            target=lambda: self.client.post("/text", params={"text": "hello"})
+        )
+        slow.start()
+        self.addCleanup(slow.join)
+        self.addCleanup(release.set)
+        self.assertTrue(started.wait(5))
+
+        began = time.monotonic()
+        response = self.client.get("/ping")
+        self.assertEqual(response.json(), "online")
+        self.assertLess(time.monotonic() - began, 2)
+        self.assertFalse(release.is_set())
 
     def test_import_does_not_load_models(self):
         sys.modules.pop("voice", None)
