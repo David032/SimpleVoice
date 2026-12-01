@@ -1,6 +1,7 @@
 from contextlib import asynccontextmanager
 from typing import Annotated, List
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from moonshine_voice import (
@@ -16,12 +17,19 @@ import struct
 import time
 import tempfile
 import logging
+import threading
 
 logger = logging.getLogger(__name__)
 
 # Get project root directory
 project_root = os.path.dirname(os.path.abspath(__file__))
 project_dir = project_root[:-9]
+
+
+# Model objects are not assumed to be thread-safe. Inference runs in worker
+# threads so the event loop stays free, but calls on each model are serialised.
+transcriber_lock = threading.Lock()
+tts_lock = threading.Lock()
 
 
 def transcribe(transcriber: Transcriber, audio_data: List[float], sample_rate: int):
@@ -108,15 +116,22 @@ async def convert_speech_to_text(file: UploadFile, request: Request):
         with open(temp_file_path, "wb") as temp_file:
             temp_file.write(await file.read())
         
-        audio_data, sample_rate = load_wav_file(temp_file_path)
-        transcript = transcribe(state.transcriber, audio_data, sample_rate=sample_rate)
-        generated_text = ""
-        for line in transcript.lines:
-            generated_text += line.text + " "
-
-        os.remove(temp_file_path)  # Clean up the temporary file
+        try:
+            generated_text = await run_in_threadpool(
+                transcribe_file, state.transcriber, temp_file_path
+            )
+        finally:
+            if os.path.exists(temp_file_path):
+                os.remove(temp_file_path)  # Clean up the temporary file
 
         return {"generated_text": generated_text}
+
+
+def transcribe_file(transcriber: Transcriber, path: str) -> str:
+    audio_data, sample_rate = load_wav_file(path)
+    with transcriber_lock:
+        transcript = transcribe(transcriber, audio_data, sample_rate=sample_rate)
+    return "".join(line.text + " " for line in transcript.lines)
 
 def save_tuple_to_wav(audio_tuple, output_filename):
     """
@@ -148,10 +163,15 @@ def save_tuple_to_wav(audio_tuple, output_filename):
         packed_data = struct.pack(f"{num_frames}h", *int_samples)
         wav_file.writeframes(packed_data)
 
+def synthesize(tts, text: str):
+    with tts_lock:
+        return tts.synthesize(text)
+
+
 @app.post("/text")
 async def convert_text_to_speech(text: str, request: Request):
     state = require_ready(request)
-    pcm_data = state.tts.synthesize(text)
+    pcm_data = await run_in_threadpool(synthesize, state.tts, text)
     # Save the generated speech to a temporary WAV file
     timestamp = int(time.time())
     filename = f"generated_speech_{timestamp}.wav"
