@@ -1,5 +1,6 @@
+from contextlib import asynccontextmanager
 from typing import Annotated, List
-from fastapi import FastAPI, File, UploadFile
+from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
 from moonshine_voice import (
@@ -14,33 +15,88 @@ import wave
 import struct
 import time
 import tempfile
+import logging
 
-model_path, model_arch = get_model_for_language("en")
-transcriber = Transcriber(model_path=model_path, model_arch=model_arch)
-tts = TextToSpeech().language("en")
+logger = logging.getLogger(__name__)
 
 # Get project root directory
 project_root = os.path.dirname(os.path.abspath(__file__))
 project_dir = project_root[:-9]
 
 
-tts.voice("zipvoice_new_zealand_female")
-
-tts.load()
-
 def transcribe(transcriber: Transcriber, audio_data: List[float], sample_rate: int):
     transcript = transcriber.transcribe_without_streaming(audio_data, sample_rate=sample_rate, flags=0)
     return transcript
 
-app = FastAPI()
+def load_models():
+    model_path, model_arch = get_model_for_language("en")
+    transcriber = Transcriber(model_path=model_path, model_arch=model_arch)
+    tts = TextToSpeech().language("en")
+    tts.voice("zipvoice_new_zealand_female")
+    tts.load()
+    return transcriber, tts
+
+
+def unload_models(app: FastAPI):
+    for name in ("transcriber", "tts"):
+        component = getattr(app.state, name, None)
+        close = getattr(component, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                logger.exception("Failed to close %s", name)
+        setattr(app.state, name, None)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.transcriber = None
+    app.state.tts = None
+    app.state.startup_error = None
+    try:
+        app.state.transcriber, app.state.tts = load_models()
+    except Exception as error:
+        logger.exception("Speech model initialization failed")
+        app.state.startup_error = f"{type(error).__name__}: {error}"
+        unload_models(app)
+        raise
+    try:
+        yield
+    finally:
+        unload_models(app)
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+def is_ready(app: FastAPI) -> bool:
+    return (
+        getattr(app.state, "transcriber", None) is not None
+        and getattr(app.state, "tts", None) is not None
+    )
+
+
+def require_ready(request: Request):
+    if not is_ready(request.app):
+        raise HTTPException(status_code=503, detail="Speech models are not ready")
+    return request.app.state
+
 
 @app.get("/ping")
 def read_root():
     return "online"
 
 
+@app.get("/ready")
+def read_ready(request: Request):
+    require_ready(request)
+    return "ready"
+
+
 @app.post("/speech")
-async def convert_speech_to_text(file: UploadFile):
+async def convert_speech_to_text(file: UploadFile, request: Request):
+    state = require_ready(request)
     if file.content_type != "audio/wav":
         return {"error": "Invalid file type. Please upload a WAV file."}
     else:
@@ -53,7 +109,7 @@ async def convert_speech_to_text(file: UploadFile):
             temp_file.write(await file.read())
         
         audio_data, sample_rate = load_wav_file(temp_file_path)
-        transcript = transcribe(transcriber, audio_data, sample_rate=sample_rate)
+        transcript = transcribe(state.transcriber, audio_data, sample_rate=sample_rate)
         generated_text = ""
         for line in transcript.lines:
             generated_text += line.text + " "
@@ -93,8 +149,9 @@ def save_tuple_to_wav(audio_tuple, output_filename):
         wav_file.writeframes(packed_data)
 
 @app.post("/text")
-async def convert_text_to_speech(text: str):
-    pcm_data = tts.synthesize(text)
+async def convert_text_to_speech(text: str, request: Request):
+    state = require_ready(request)
+    pcm_data = state.tts.synthesize(text)
     # Save the generated speech to a temporary WAV file
     timestamp = int(time.time())
     filename = f"generated_speech_{timestamp}.wav"
