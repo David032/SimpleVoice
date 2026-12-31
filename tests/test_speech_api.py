@@ -76,6 +76,9 @@ class SpeechApiTests(unittest.TestCase):
 
     def test_text_returns_wav_and_removes_temporary_file(self):
         self.tts.synthesize.return_value = ([0.0, 0.5, -0.5], 16000)
+        self.tts.voice.reset_mock()
+        self.tts.close.reset_mock()
+        self.tts.load.reset_mock()
         with patch.object(self.voice.time, "time", return_value=12345):
             response = self.client.post("/text", params={"text": "hello"})
 
@@ -88,6 +91,51 @@ class SpeechApiTests(unittest.TestCase):
             self.assertEqual(wav.getnframes(), 3)
             self.assertEqual(wav.readframes(3), b"\x00\x00\xff\x3f\x01\xc0")
         self.assertEqual(list(Path("tmp").iterdir()), [])
+        self.tts.voice.assert_not_called()
+        self.tts.close.assert_not_called()
+        self.tts.load.assert_not_called()
+        self.assertEqual(self.voice.app.state.tts_voice, self.voice.DEFAULT_TTS_VOICE)
+
+    def test_voices_returns_supported_and_downloadable_voice_ids(self):
+        voices = {
+            "present": ["zipvoice_new_zealand_female"],
+            "downloadable": ["kokoro_af_heart"],
+        }
+        with patch.object(self.voice, "list_tts_voices", return_value=voices) as list_voices:
+            response = self.client.get("/voices")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), voices)
+        list_voices.assert_called_once_with("en")
+
+    def test_text_rejects_unsupported_voice(self):
+        voices = {"present": [], "downloadable": ["kokoro_af_heart"]}
+        with patch.object(self.voice, "list_tts_voices", return_value=voices):
+            response = self.client.post(
+                "/text", params={"text": "hello", "voice": "not-a-supported-voice"}
+            )
+
+        self.assertEqual(response.status_code, 422)
+        self.assertIn("Unsupported voice", response.json()["detail"])
+        self.tts.synthesize.assert_not_called()
+        self.tts.close.assert_not_called()
+
+    def test_text_switches_to_a_supported_voice(self):
+        voices = {"present": [], "downloadable": ["kokoro_af_heart"]}
+        self.tts.synthesize.return_value = ([0.0], 16000)
+        self.tts.voice.reset_mock()
+        self.tts.load.reset_mock()
+        with patch.object(self.voice, "list_tts_voices", return_value=voices):
+            response = self.client.post(
+                "/text", params={"text": "hello", "voice": "kokoro_af_heart"}
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.tts.close.assert_called_once_with()
+        self.tts.voice.assert_called_once_with("kokoro_af_heart")
+        self.tts.load.assert_called_once_with()
+        self.tts.synthesize.assert_called_once_with("hello")
+        self.assertEqual(self.voice.app.state.tts_voice, "kokoro_af_heart")
 
     def test_text_removes_temporary_file_when_writing_fails(self):
         self.tts.synthesize.return_value = ([0.0], 16000)
