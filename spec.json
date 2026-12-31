@@ -21,6 +21,40 @@
                 }
             }
         },
+        "/ready": {
+            "get": {
+                "summary": "Read Ready",
+                "operationId": "read_ready_ready_get",
+                "responses": {
+                    "200": {
+                        "description": "Successful Response",
+                        "content": {
+                            "application/json": {
+                                "schema": {}
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        "/voices": {
+            "get": {
+                "summary": "Read Voices",
+                "operationId": "read_voices_voices_get",
+                "responses": {
+                    "200": {
+                        "description": "Successful Response",
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "$ref": "#/components/schemas/TTSVoiceCatalog"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
         "/speech": {
             "post": {
                 "summary": "Convert Speech To Text",
@@ -70,6 +104,24 @@
                             "type": "string",
                             "title": "Text"
                         }
+                    },
+                    {
+                        "name": "voice",
+                        "in": "query",
+                        "required": false,
+                        "schema": {
+                            "anyOf": [
+                                {
+                                    "type": "string"
+                                },
+                                {
+                                    "type": "null"
+                                }
+                            ],
+                            "description": "Supported English voice ID from GET /voices.",
+                            "title": "Voice"
+                        },
+                        "description": "Supported English voice ID from GET /voices."
                     }
                 ],
                 "responses": {
@@ -123,6 +175,30 @@
                 },
                 "type": "object",
                 "title": "HTTPValidationError"
+            },
+            "TTSVoiceCatalog": {
+                "properties": {
+                    "present": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "title": "Present"
+                    },
+                    "downloadable": {
+                        "items": {
+                            "type": "string"
+                        },
+                        "type": "array",
+                        "title": "Downloadable"
+                    }
+                },
+                "type": "object",
+                "required": [
+                    "present",
+                    "downloadable"
+                ],
+                "title": "TTSVoiceCatalog"
             },
             "ValidationError": {
                 "properties": {

@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
-from typing import Annotated, List
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from typing import Annotated, List, TypedDict
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
@@ -21,6 +21,14 @@ import threading
 
 logger = logging.getLogger(__name__)
 
+DEFAULT_TTS_VOICE = "zipvoice_new_zealand_female"
+
+
+class TTSVoiceCatalog(TypedDict):
+    present: list[str]
+    downloadable: list[str]
+
+
 # Get project root directory
 project_root = os.path.dirname(os.path.abspath(__file__))
 project_dir = project_root[:-9]
@@ -40,7 +48,7 @@ def load_models():
     model_path, model_arch = get_model_for_language("en")
     transcriber = Transcriber(model_path=model_path, model_arch=model_arch)
     tts = TextToSpeech().language("en")
-    tts.voice("zipvoice_new_zealand_female")
+    tts.voice(DEFAULT_TTS_VOICE)
     tts.load()
     return transcriber, tts
 
@@ -55,15 +63,18 @@ def unload_models(app: FastAPI):
             except Exception:
                 logger.exception("Failed to close %s", name)
         setattr(app.state, name, None)
+    app.state.tts_voice = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     app.state.transcriber = None
     app.state.tts = None
+    app.state.tts_voice = None
     app.state.startup_error = None
     try:
         app.state.transcriber, app.state.tts = load_models()
+        app.state.tts_voice = DEFAULT_TTS_VOICE
     except Exception as error:
         logger.exception("Speech model initialization failed")
         app.state.startup_error = f"{type(error).__name__}: {error}"
@@ -75,7 +86,7 @@ async def lifespan(app: FastAPI):
         unload_models(app)
 
 
-app = FastAPI(lifespan=lifespan)
+app = FastAPI(title="SimpleVoice", lifespan=lifespan)
 
 
 def is_ready(app: FastAPI) -> bool:
@@ -100,6 +111,11 @@ def read_root():
 def read_ready(request: Request):
     require_ready(request)
     return "ready"
+
+
+@app.get("/voices")
+def read_voices() -> TTSVoiceCatalog:
+    return list_tts_voices("en")
 
 
 @app.post("/speech")
@@ -163,15 +179,39 @@ def save_tuple_to_wav(audio_tuple, output_filename):
         packed_data = struct.pack(f"{num_frames}h", *int_samples)
         wav_file.writeframes(packed_data)
 
-def synthesize(tts, text: str):
+def synthesize(state, text: str, voice: str | None = None):
     with tts_lock:
-        return tts.synthesize(text)
+        requested_voice = voice or DEFAULT_TTS_VOICE
+        if state.tts_voice != requested_voice:
+            state.tts_voice = None
+            state.tts.close()
+            state.tts.voice(requested_voice)
+            state.tts.load()
+            state.tts_voice = requested_voice
+        return state.tts.synthesize(text)
 
 
 @app.post("/text")
-async def convert_text_to_speech(text: str, request: Request):
+async def convert_text_to_speech(
+    text: str,
+    request: Request,
+    voice: Annotated[
+        str | None,
+        Query(description="Supported English voice ID from GET /voices."),
+    ] = None,
+):
     state = require_ready(request)
-    pcm_data = await run_in_threadpool(synthesize, state.tts, text)
+    if voice is not None:
+        supported_voices = list_tts_voices("en")
+        supported_voice_ids = set(supported_voices["present"]) | set(
+            supported_voices["downloadable"]
+        )
+        if voice not in supported_voice_ids:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Unsupported voice '{voice}'. See GET /voices for supported voice IDs.",
+            )
+    pcm_data = await run_in_threadpool(synthesize, state, text, voice)
     # Save the generated speech to a temporary WAV file
     timestamp = int(time.time())
     filename = f"generated_speech_{timestamp}.wav"
